@@ -28,7 +28,7 @@ LINE = "─" * 78
 
 @dataclass(slots=True)
 class PlayerWeight:
-    user_id: int
+    user_id: str  # opaque per-user token from the API, not the telegram id
     weight: Decimal
     chance_percent: Decimal
     total_bet_ton: Decimal
@@ -55,7 +55,7 @@ def winner_from_weights(
     client_seed: str,
     nonce: int,
     players: list[PlayerWeight],
-) -> tuple[int, str, Decimal, Decimal]:
+) -> tuple[str, str, Decimal, Decimal]:
     message = f"{client_seed}:{nonce}".encode()
     digest = hmac.new(server_seed.encode(), message, hashlib.sha256).hexdigest()
     total_weight = sum((p.weight for p in players), Decimal("0"))
@@ -72,46 +72,38 @@ def winner_from_weights(
     return last.user_id, digest, roll, total_weight
 
 
+def _quantize9(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.000000001"), rounding=ROUND_DOWN)
+
+
 def parse_players(data: dict[str, Any]) -> list[PlayerWeight]:
+    """Weights come from each player's `total_bet_ton` (the exact stake that
+    drives the draw); `chance_percent` is only a rounded display value."""
     participants = data.get("participants") or []
-    total_weight = d(data.get("total_weight"))
     players = []
-    allocated = Decimal("0")
-    for idx, row in enumerate(participants):
+    for row in participants:
         user = row.get("user") or {}
-        user_id = int(user["id"])
-        chance = d(row.get("chance_percent"))
-        # Reconstruct per-user weight from chance + total_weight.
-        if idx < len(participants) - 1:
-            weight = (total_weight * chance / Decimal("100")).quantize(
-                Decimal("0.000000001"),
-                rounding=ROUND_DOWN,
-            )
-            allocated += weight
-        else:
-            weight = (total_weight - allocated).quantize(
-                Decimal("0.000000001"),
-                rounding=ROUND_DOWN,
-            )
+        user_id = str(user["id"])
+        bet = _quantize9(d(row.get("total_bet_ton")))
         players.append(
             PlayerWeight(
                 user_id=user_id,
-                weight=weight,
-                chance_percent=chance,
-                total_bet_ton=d(row.get("total_bet_ton")),
+                weight=bet,
+                chance_percent=d(row.get("chance_percent")),
+                total_bet_ton=bet,
             )
         )
     return players
 
 
-def winner_from_payload(data: dict[str, Any]) -> int | None:
+def winner_from_payload(data: dict[str, Any]) -> str | None:
     winner = data.get("winner")
     if isinstance(winner, dict) and winner.get("id") is not None:
-        return int(winner["id"])
+        return str(winner["id"])
     return None
 
 
-def awarded_from_payload(winner_id: int, players: list[PlayerWeight]) -> Decimal:
+def awarded_from_payload(winner_id: str, players: list[PlayerWeight]) -> Decimal:
     pot = sum((p.total_bet_ton for p in players), Decimal("0"))
     own = next((p.total_bet_ton for p in players if p.user_id == winner_id), Decimal("0"))
     return pot - own
@@ -152,6 +144,9 @@ def print_report(data: dict[str, Any]) -> int:
     if data.get("hmac_hex") is not None:
         hmac_ok = str(data["hmac_hex"]).lower() == computed_hmac.lower()
     winner_ok = payload_winner is None or payload_winner == computed_winner
+    roll_ok = True
+    if data.get("winner_roll_value") is not None:
+        roll_ok = _quantize9(d(data["winner_roll_value"])) == roll
 
     won_ton = awarded_from_payload(computed_winner, players)
 
@@ -173,6 +168,7 @@ def print_report(data: dict[str, Any]) -> int:
     print("Verification")
     print(f"  seed hash    : {'OK' if hash_ok else 'FAIL'}")
     print(f"  hmac         : {'OK' if hmac_ok else 'FAIL'}")
+    print(f"  roll value   : {'OK' if roll_ok else 'FAIL'}")
     print(f"  winner match : {'OK' if winner_ok else 'FAIL'}")
     print(LINE)
     print("Players")
@@ -192,10 +188,12 @@ def print_report(data: dict[str, Any]) -> int:
         print("Reason: sha256(server_seed) does not match seed_hash.")
     if not hmac_ok:
         print("Reason: recomputed HMAC does not match payload hmac_hex.")
+    if not roll_ok:
+        print("Reason: recomputed roll does not match payload winner_roll_value.")
     if not winner_ok:
         print("Reason: recomputed winner does not match payload winner.")
 
-    return 0 if hash_ok and hmac_ok and winner_ok else 1
+    return 0 if hash_ok and hmac_ok and roll_ok and winner_ok else 1
 
 
 def main() -> int:
